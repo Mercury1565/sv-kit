@@ -188,6 +188,31 @@ def create_app(cfg: Config) -> FastAPI:
         st.bus.publish({"type": "group.updated", "group_id": gid, "status": g.status, "name": g.name})
         return g.to_dict()
 
+    @api.post("/groups/{gid}/cancel")
+    def cancel_group(gid: str) -> dict[str, Any]:
+        """Stop a running batch (sweep, matrix, sim --all): its running tools are killed, queued runs never
+        start, finished runs are kept. The batch's own job then ends it with status "cancelled".
+        A batch left "running" by an svkit process that is gone is marked cancelled at once."""
+        try:
+            g = st.db.get_group(gid)
+        except KeyError:
+            raise HTTPException(404, f"no group {gid}")
+        if g.status != "running":
+            raise HTTPException(409, f"batch {gid} is already {g.status}")
+        if st.runner.cancel_group(gid):
+            st.bus.publish({"type": "group.updated", "group_id": gid, "status": "running", "cancelling": True})
+            return {"group_id": gid, "cancelling": True}
+        busy = [r.id for r in st.db.list_runs(group_id=gid, limit=5000) if r.status in ("queued", "running")]
+        if busy:
+            raise HTTPException(409, f"batch {gid} is being run by another svkit process (e.g. `svkit sweep` in a "
+                                     f"terminal): stop it there with Ctrl-C")
+        result = g.result
+        if g.kind == "sweep" and isinstance(result, dict) and "points" in result:
+            result = {**result, "status": "cancelled"}
+        st.db.update_group(gid, status="cancelled", result=result)
+        st.bus.publish({"type": "group.updated", "group_id": gid, "status": "cancelled", "result": result})
+        return {"group_id": gid, "cancelling": False}
+
     @api.delete("/groups/{gid}")
     def delete_group(gid: str) -> dict[str, Any]:
         """Remove a batch and all its runs (see RunDB.delete_group); 409 while any of its runs is busy."""

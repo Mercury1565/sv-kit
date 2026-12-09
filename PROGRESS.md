@@ -4,7 +4,7 @@
 - **Phase:** Phases 0–3 implemented. **Both flows now run on real tools** (VCS + DC on CAEN; Verilator + Yosys + OpenSTA on the dev host). **~85 % to MVP.** Remaining: a frontend rebuild (sweep note, new API endpoints; needs Node), browser click-through of every view, web proposal 5, the Icarus decision, and the OSS flow on CAEN (blocked on OpenSTA).
 - **Dogfood checkpoint (EECS 470 copy in `~/svkit-work/dogfood`):** `svkit init` needs **no hand edits**. 21/21 tests pass on VCS, the DC matrix runs (TT/SS/FF), and the clock sweep finds **T_min = 4708 ps** (14 DC runs). TPI uses it, and the dashboard API works on the real CPU.
 - **Demoable on CAEN:** `cd ~/svkit-work/dogfood && svkit serve`, then `ssh -L 3572:localhost:3572 <caen host>` from your laptop.
-- **New (iter 4–7):** runs on a laptop without Synopsys (automatic Verilator/Yosys/OpenSTA fallback), plain-language dashboard with (i) explanations, **unit tests as their own suite** (Tests → Unit tests, waves at the first error), FST waveform archive, and **schematic Blocks/Gates diagrams** (netlistsvg, gate symbols from Liberty); **choose which tests to run** (Perf → Run tests…, `svkit sim a b c`) and **name runs and batches** (iter 7); **exports** (synth reports .txt, Perf PNG / CSV), a CPI / IPC / TPI switch and **one test across runs** (iter 8); **releases + `svkit update`** (iter 9); **remove runs** (iter 10), **remove a perf batch** (iter 11) and **mean CPI / TPI per batch, compared** (iter 17).
+- **New (iter 4–7):** runs on a laptop without Synopsys (automatic Verilator/Yosys/OpenSTA fallback), plain-language dashboard with (i) explanations, **unit tests as their own suite** (Tests → Unit tests, waves at the first error), FST waveform archive, and **schematic Blocks/Gates diagrams** (netlistsvg, gate symbols from Liberty); **choose which tests to run** (Perf → Run tests…, `svkit sim a b c`) and **name runs and batches** (iter 7); **exports** (synth reports .txt, Perf PNG / CSV), a CPI / IPC / TPI switch and **one test across runs** (iter 8); **releases + `svkit update`** (iter 9); **remove runs** (iter 10), **remove a perf batch** (iter 11), **mean CPI / TPI per batch, compared** (iter 17) and **stop and remove clock sweeps** (iter 18).
 - **Needs owner:**
   1. **OpenSTA on CAEN:** installing it (micromamba + `litex-hub::openroad` into `~/tools`) was blocked by the permission classifier as running downloaded code. Approve it, or install it yourself, to run the OSS flow and its tests on CAEN.
   2. **X-trace parity on the OSS flow:** Verilator is 2-state, so it never shows X. Recommend pulling an Icarus sim adapter into the MVP (scope change vs decision #18).
@@ -482,3 +482,29 @@ svkit serve   # Perf → Compare batches
 (cd web && npx vitest run src/lib/perfMeans.test.ts src/views/perfBatches.test.tsx)
 .venv/bin/python -m pytest tests/test_perf_history.py
 ```
+
+## Iteration 18 — 2026-12-09 — Stop and remove clock sweeps
+**Status:** done
+**What works now:**
+- **Clock sweep → Stop sweep** (on a running sweep, in its page and in the sweep list): after a confirmation, the synthesis runs in progress are killed, no new points start, and the sweep ends as **stopped**. The points that finished are kept, with the fastest passing clock among them.
+- **Clock sweep → Remove sweep** (on a sweep that has ended): after a confirmation, the sweep and all its synthesis runs and files are removed, as *Remove batch* does for perf batches.
+- A sweep left "running" by a server that exited (restart, crash) can now be stopped, which marks it stopped at once, and then removed. Before, it could never be removed.
+- New route `POST /api/groups/{id}/cancel`. It works for any batch (sweep, matrix, `sim --all`), and its runs end `cancelled`. Only the Sweep page has the button for now.
+- Checked live on a pipe5 copy with Yosys + OpenSTA: stopping a 2-wide sweep mid-point ended both runs in under a second with no tool processes left, and removing it then succeeded.
+**Decisions made (and why):**
+- A cancel flag per batch lives in the `Runner` and is shared by every run of the batch (`RunContext.cancel`). The existing `sh()` watcher already kills the tool's process group on that flag, and the Synopsys seat wait already honours it, so no adapter changed. A run killed this way is recorded as `cancelled`, not `error`.
+- A run whose batch is already cancelled never starts (`runner.Cancelled`), and a run waiting for an svkit license seat gives up its wait.
+- The server refuses (409) to cancel a batch that another svkit process (a terminal `svkit sweep`) is running: it cannot reach that process, and Ctrl-C there already kills its tools.
+- `SweepResult.status` gains `cancelled` (docs/ARCHITECTURE.md §5 and §6).
+**Known gaps / risks:**
+- No Stop button yet for a running matrix or test batch; the API supports it.
+- A batch has no owner process recorded. If a terminal `svkit sweep` sits between points when the server marks its stale-looking batch stopped, the terminal sweep writes over that status at its next point.
+**Next iteration plan:**
+- Stop buttons for matrix and test batches (Synthesis, Perf).
+**How to see it:**
+```
+svkit serve   # Clock sweep → Sweep clock, then Stop sweep; once stopped, Remove sweep
+.venv/bin/python -m pytest tests/test_sweep.py
+(cd web && npx vitest run src/views/sweepActions.test.tsx)
+```
+

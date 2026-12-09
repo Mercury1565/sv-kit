@@ -204,6 +204,6 @@ class SweepResult(_Model):
     points: list[SweepPoint] = Field(default_factory=list)   # sorted by period
     t_min: Optional[float] = None   # ps, tightest passing period
     t_min_run_id: Optional[str] = None
-    status: Literal["running", "done", "failed"] = "running"
+    status: Literal["running", "done", "failed", "cancelled"] = "running"
     criterion: Literal["setup+hold", "setup"] = "setup+hold"   # "setup": hold failed independent of period
     note: Optional[str] = None      # why the criterion changed or the search stopped early

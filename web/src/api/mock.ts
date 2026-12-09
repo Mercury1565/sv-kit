@@ -414,7 +414,7 @@ function sweepOf(st: MockState, gid: string): SweepResult {
     .sort((a, b) => a.period - b.period);
   const pass = pts.filter((p) => p.passed);
   const tmin = pass.length ? pass[0] : null;
-  return { group_id: gid, knob: "clock_period", tol: Number(g.params.tol ?? 50), points: pts, t_min: tmin?.period ?? null, t_min_run_id: tmin?.run_id ?? null, status: g.status === "running" ? "running" : "done" };
+  return { group_id: gid, knob: "clock_period", tol: Number(g.params.tol ?? 50), points: pts, t_min: tmin?.period ?? null, t_min_run_id: tmin?.run_id ?? null, status: g.status === "running" || g.status === "cancelled" ? g.status : "done" };
 }
 
 function compareOf(st: MockState, ids: string[]): CompareResult {
@@ -926,6 +926,19 @@ export class MockBackend implements Transport {
       return r;
     }
     if (path === "/api/groups") return st.groups.filter((g) => !s("kind") || g.kind === s("kind"));
+    if ((m = /^\/api\/groups\/([^/]+)\/cancel$/.exec(path)) && method === "POST") {
+      const g = st.groups.find((x) => x.id === m![1]);
+      if (!g) throw new ApiError(404, `no group ${m[1]}`, path);
+      if (g.status !== "running") throw new ApiError(409, `batch ${g.id} is already ${g.status}`, path);
+      for (const r of st.runs.filter((x) => x.group_id === g.id && (x.status === "queued" || x.status === "running"))) {
+        r.status = "cancelled";
+        r.message = "cancelled: the batch was stopped";
+        this.emit({ type: "run.status", run_id: r.id, status: r.status, message: r.message });
+      }
+      g.status = "cancelled";
+      setTimeout(() => this.emit({ type: "group.updated", group_id: g.id, status: g.status }), 50);
+      return { group_id: g.id, cancelling: true };
+    }
     if ((m = /^\/api\/groups\/([^/]+)$/.exec(path))) {
       const g = st.groups.find((x) => x.id === m![1]);
       if (!g) throw new ApiError(404, `no group ${m[1]}`, path);

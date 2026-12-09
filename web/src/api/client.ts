@@ -143,6 +143,8 @@ export const api = {
   group: (id: string) => req<Group>("GET", `/api/groups/${enc(id)}`),
   /** Name a batch (sim --all, matrix, sweep); an empty name removes it. */
   renameGroup: (id: string, name: string) => req<Group>("PATCH", `/api/groups/${enc(id)}`, undefined, { name }),
+  /** Stop a running batch (sweep, matrix, sim --all): running tools are killed, queued runs never start. */
+  cancelGroup: (id: string) => req<{ group_id: string; cancelling: boolean }>("POST", `/api/groups/${enc(id)}/cancel`),
   /** Remove a batch with all its runs and their files (409 while any of them is queued or running). */
   deleteGroup: (id: string) => req<{ deleted: string; runs: string[]; changed: string[] }>("DELETE", `/api/groups/${enc(id)}`),
 

@@ -38,7 +38,7 @@ def make_router(st) -> APIRouter:
             raise HTTPException(404, f"group {gid} is a {g.kind!r} group, not a sweep")
         if not g.result:
             tol = float((g.params or {}).get("tol", 50))
-            status = "running" if g.status == "running" else "failed"
+            status = g.status if g.status in ("running", "cancelled") else "failed"
             return SweepResult(group_id=gid, tol=tol, status=status).model_dump(mode="json")
         return SweepResult.model_validate(g.result).model_dump(mode="json")
 

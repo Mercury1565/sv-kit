@@ -171,6 +171,7 @@ the wave file's timescale (reported by the wave API).
 * `PerfResult`: test, cycles, instrs, cpi, stalls, period, period_source, tpi (ps/instr).
 * `XTraceNode`: signal, time, value, driver{kind, file, line, text}, cause (XCause), note, children.
 * `CompareResult` / `MetricDelta`, `SweepResult` / `SweepPoint`.
+  `SweepResult.status` is `running|done|failed|cancelled` (cancelled: stopped by the user; finished points kept).
   `SweepResult.criterion` is `setup+hold` by default. It becomes `setup` when the loosest point meets
   setup but still fails hold: hold does not depend on the period, so a looser clock cannot fix it.
   `SweepResult.note` says why the criterion changed, or why the search stopped early (nothing passes
@@ -242,6 +243,7 @@ All JSON. Base `/api`. Errors: `{"detail": "..."}` with 4xx/5xx.
 | `PATCH /api/runs/{id}` `{name}` | `Run`; empty or null name removes it; emits `run.updated` |
 | `GET /api/groups?kind=` / `GET /api/groups/{id}` | `[Group]` / `Group` (+ `runs: [RunSummary]`) |
 | `PATCH /api/groups/{id}` `{name}` | `Group`; empty or null name removes it; emits `group.updated` |
+| `POST /api/groups/{id}/cancel` | `{group_id, cancelling}`; 404 unknown, 409 when not `running`, or when another svkit process (a CLI) runs it. Stops a batch this server runs: its running tools are killed (SIGTERM to the process group), queued runs never start, finished runs are kept; those runs end `cancelled`, then the batch (and a sweep's `SweepResult.status`) becomes `cancelled`, via `group.updated`. A batch left `running` by an exited process is marked `cancelled` at once (`cancelling: false`) |
 | `DELETE /api/groups/{id}` | `{deleted, runs:[ids], changed:[ids]}`; 404 unknown, 409 when any of its runs is queued/running (then nothing is removed). Removes every run of the batch as `DELETE /api/runs/{id}` does (oldest first), then the batch; `changed` lists runs outside the batch that took over a removed result. Emits `run.deleted` per run, `run.updated` per changed run, then `group.deleted {group_id}` |
 | `GET /api/compare?ids=r_1,r_2,...` | `CompareResult` (first id = baseline) |
 | `GET /api/sweeps/{group_id}` | `SweepResult` |

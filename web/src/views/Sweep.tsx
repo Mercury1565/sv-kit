@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import type { SweepResult } from "../api/types";
 import { axisStyle, baseOption, EChart, type ChartTheme } from "../components/EChart";
 import { JobButton } from "../components/JobButton";
+import { RemoveBatchConfirm, StopBatchConfirm } from "../components/RemoveBatch";
 import { Empty, ErrorState, Loading } from "../components/States";
 import { useApp } from "../lib/appState";
 import { DASH, fmtAgo, fmtCompact, fmtNum, fmtPs, fmtSigned, isNum } from "../lib/format";
@@ -35,11 +36,24 @@ function SweepLauncher() {
   );
 }
 
+/** Status chip for a sweep: cancelled reads as "stopped". */
+function SweepStatus({ status }: { status: string }) {
+  const cls = status === "done" ? "good" : status === "failed" ? "bad" : status === "running" ? "run" : "";
+  return <span className={`chip ${cls}`}>{status === "cancelled" ? "stopped" : status}</span>;
+}
+
+type Pending = { gid: string; name?: string | null; action: "stop" | "remove" };
+
 function SweepIndex() {
   const groups = useAsync(() => api.groups("sweep"), []);
+  const [pending, setPending] = useState<Pending | null>(null);
   useServerEvents((ev) => {
-    if (ev.type === "group.updated") groups.reload();
+    if (ev.type === "group.updated" || ev.type === "group.deleted") groups.reload();
   });
+  const done = () => {
+    setPending(null);
+    groups.reload();
+  };
   return (
     <div className="view">
       <div className="view-head">
@@ -47,6 +61,12 @@ function SweepIndex() {
         <span className="spacer" />
         <SweepLauncher />
       </div>
+      {pending?.action === "stop" && (
+        <StopBatchConfirm group={{ id: pending.gid, name: pending.name }} what="sweep" onStopped={done} onCancel={() => setPending(null)} />
+      )}
+      {pending?.action === "remove" && (
+        <RemoveBatchConfirm group={{ id: pending.gid, name: pending.name }} what="sweep" onRemoved={done} onCancel={() => setPending(null)} />
+      )}
       {groups.error ? (
         <ErrorState error={groups.error} onRetry={groups.reload} />
       ) : !groups.data ? (
@@ -64,6 +84,7 @@ function SweepIndex() {
                 <th>Status</th>
                 <th className="num">Precision</th>
                 <th className="num">Started</th>
+                <th><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -75,9 +96,20 @@ function SweepIndex() {
                     <td className="mono">
                       <a href={`#/sweep/${g.id}`}>{g.id}</a>
                     </td>
-                    <td>{g.status}</td>
+                    <td><SweepStatus status={g.status} /></td>
                     <td className="num">{isNum(g.params.tol) ? `${g.params.tol} ps` : DASH}</td>
                     <td className="num">{fmtAgo(g.created_at)}</td>
+                    <td className="num" onClick={(e) => e.stopPropagation()}>
+                      {g.status === "running" ? (
+                        <button className="small" onClick={() => setPending({ gid: g.id, name: g.name, action: "stop" })} aria-label={`Stop sweep ${g.id}`} title="Stop this sweep: kill its synthesis runs in progress">
+                          Stop
+                        </button>
+                      ) : (
+                        <button className="small" onClick={() => setPending({ gid: g.id, name: g.name, action: "remove" })} aria-label={`Remove sweep ${g.id}`} title="Remove this sweep with all its synthesis runs and their files">
+                          Remove
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
             </tbody>
@@ -158,7 +190,14 @@ export function sweepChartOption(sw: SweepResult) {
 
 function SweepDetail({ gid }: { gid: string }) {
   const sw = useAsync(() => api.sweep(gid), [gid]);
+  const [confirm, setConfirm] = useState<"stop" | "remove" | null>(null);
+  const [stopping, setStopping] = useState(false);
   useServerEvents((ev) => {
+    if (ev.type === "group.deleted" && ev.group_id === gid) navigate("/sweep");
+    if (ev.type === "group.updated" && ev.group_id === gid && ev.status !== "running") {
+      setStopping(false);
+      if (ev.status === "cancelled") sw.reload();
+    }
     if (ev.type === "group.updated" && ev.group_id === gid) {
       if (ev.result && "points" in ev.result) sw.setData(() => ev.result as unknown as SweepResult);
       else sw.reload();
@@ -176,17 +215,41 @@ function SweepDetail({ gid }: { gid: string }) {
         <h1>
           Sweep <span className="mono">{s.group_id}</span>
         </h1>
-        <span className={`chip ${s.status === "done" ? "good" : s.status === "failed" ? "bad" : "run"}`}>{s.status}</span>
+        <SweepStatus status={stopping && s.status === "running" ? "stopping…" : s.status} />
         <span className="muted small">
           varies {s.knob === "clock_period" ? "the clock period" : s.knob} · precision {fmtNum(s.tol, 0)} ps · {s.points.length} synthesis runs
         </span>
         <span className="spacer" />
+        {s.status === "running" ? (
+          <button onClick={() => setConfirm((c) => (c === "stop" ? null : "stop"))} disabled={stopping} aria-expanded={confirm === "stop"} title="Stop this sweep: kill its synthesis runs in progress; finished points are kept">
+            {stopping ? "Stopping…" : "Stop sweep"}
+          </button>
+        ) : (
+          <button onClick={() => setConfirm((c) => (c === "remove" ? null : "remove"))} aria-expanded={confirm === "remove"} title="Remove this sweep with all its synthesis runs and their files">
+            Remove sweep
+          </button>
+        )}
         <SweepLauncher />
       </div>
+      {confirm === "stop" && s.status === "running" && (
+        <StopBatchConfirm
+          group={{ id: gid }}
+          what="sweep"
+          onCancel={() => setConfirm(null)}
+          onStopped={() => {
+            setConfirm(null);
+            setStopping(true);
+            sw.reload();
+          }}
+        />
+      )}
+      {confirm === "remove" && s.status !== "running" && (
+        <RemoveBatchConfirm group={{ id: gid }} what="sweep" onCancel={() => setConfirm(null)} onRemoved={() => navigate("/sweep")} />
+      )}
       <div className="cards">
         <div className="card">
           <div className="label"><Term id="t_min" /></div>
-          <div className={`value ${isNum(s.t_min) ? "good" : ""}`}>{isNum(s.t_min) ? fmtPs(s.t_min) : s.status === "running" ? "searching…" : "none passed"}</div>
+          <div className={`value ${isNum(s.t_min) ? "good" : ""}`}>{isNum(s.t_min) ? fmtPs(s.t_min) : s.status === "running" ? "searching…" : s.status === "cancelled" ? "stopped before one passed" : "none passed"}</div>
           {isNum(s.t_min) && <div className="sub">{fmtNum(1e6 / s.t_min, 1)} MHz</div>}
         </div>
         <div className="card">

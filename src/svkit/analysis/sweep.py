@@ -15,6 +15,9 @@ so P is always the tightest passing point seen, and failing points above P are
 ignored when choosing the bracket. Each point is its own (cached) synth Run of
 kind `sweep-point` in a `sweep` group; the group's `result` holds the current
 SweepResult after every point, and a `group.updated` event is published.
+
+Cancelling the group (Runner.cancel_group) kills the points in progress, starts no new ones, and
+ends the sweep with status "cancelled"; the points already finished are kept.
 """
 from __future__ import annotations
 
@@ -75,13 +78,23 @@ class _Sweep:
     def publish(self, status: str = "running") -> SweepResult:
         res = self.result(status)
         dump = res.model_dump(mode="json")
-        group_status = "running" if status == "running" else ("done" if status == "done" else "failed")
+        group_status = status if status in ("running", "done", "cancelled") else "failed"
         self.r.db.update_group(self.gid, status=group_status, result=dump)
         self.r.bus.publish({"type": "group.updated", "group_id": self.gid, "status": group_status, "result": dump})
         return res
 
-    def run_point(self, t) -> SweepPoint:
-        run = self.r.synth(flow=self.flow, sets={KNOB: t}, kind="sweep-point", group_id=self.gid)
+    def cancelled(self) -> bool:
+        return self.r.group_cancelled(self.gid)
+
+    def run_point(self, t) -> Optional[SweepPoint]:
+        """Synthesize one period; None when the sweep was cancelled before or during it."""
+        from svkit.core.runner import Cancelled
+        try:
+            run = self.r.synth(flow=self.flow, sets={KNOB: t}, kind="sweep-point", group_id=self.gid)
+        except Cancelled:
+            return None
+        if run.status == "cancelled":
+            return None
         m = run.metrics if run.status == "done" else None
         power = ((m or {}).get("power") or {}).get("total")
         p = SweepPoint(period=float(t), run_id=run.id, wns=(m or {}).get("wns"), hold_wns=(m or {}).get("hold_wns"),
@@ -189,9 +202,12 @@ def sweep_clock(runner, *, tol: float = 50, jobs: int = 2, flow: str | None = No
     g = runner.db.create_group("sweep", {"tol": tol, "jobs": jobs, "flow": flow_name, "start": t0,
                                          "knob": KNOB, "width": width, "max_points": max_points})
     sw = _Sweep(runner, tol=tol, width=width, flow=flow, max_points=max_points, group_id=g.id)
+    runner.open_group(g.id)
     try:
         sw.publish()
         p0 = sw.run_point(_snap(t0, sw.q))
+        if p0 is None or sw.cancelled():
+            return sw.publish("cancelled")
         if p0.wns is None:
             # no slack from the starting point (tool error): nothing to estimate from
             return sw.publish("done" if sw.result().t_min is not None else "failed")
@@ -201,6 +217,8 @@ def sweep_clock(runner, *, tol: float = 50, jobs: int = 2, flow: str | None = No
         sw.run_grid([t_star + s * (k - (width - 1) / 2) for k in range(width)])
         rnd = 0
         while not sw.done() and len(sw.points) < max_points:
+            if sw.cancelled():
+                break
             sw.check_hold()
             if sw.done():
                 break
@@ -216,8 +234,12 @@ def sweep_clock(runner, *, tol: float = 50, jobs: int = 2, flow: str | None = No
                 rnd = 0
             if len(sw.points) == before:        # grid resolution exhausted
                 break
+        if sw.cancelled():
+            return sw.publish("cancelled")
         res = sw.result()
         return sw.publish("done" if res.t_min is not None else "failed")
     except BaseException:
         sw.publish("failed")
         raise
+    finally:
+        runner.close_group(g.id)

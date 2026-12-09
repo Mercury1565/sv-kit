@@ -200,7 +200,9 @@ export interface SweepResult {
   points: SweepPoint[];
   t_min?: number | null;
   t_min_run_id?: string | null;
-  status: "running" | "done" | "failed";
+  /** cancelled: stopped by the user; the points finished before that are kept. */
+  status: "running" | "done" | "failed" | "cancelled";
+  note?: string | null;
 }
 
 // ------------------------------------------------------------------ Run DB

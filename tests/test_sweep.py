@@ -11,6 +11,7 @@ from svkit.analysis import sweep as S
 from svkit.config import ConfigError
 from svkit.core.events import EventBus
 from svkit.core.rundb import RunDB
+from svkit.core.runner import Runner
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -48,8 +49,14 @@ class FakeRunner:
         self.delay = delay
         self.active = self.max_active = 0
         self._l = threading.Lock()
+        self._cancels, self._cancels_lock = {}, threading.Lock()
+
+    # the real runner's batch-cancel hooks
+    open_group, close_group, cancel_group = Runner.open_group, Runner.close_group, Runner.cancel_group
+    group_cancelled, _check_cancel = Runner.group_cancelled, Runner._check_cancel
 
     def synth(self, *, flow=None, experiment=None, sets=None, group_id=None, kind="synth", use_cache=True):
+        self._check_cancel(group_id)
         t = sets["clock_period"]
         with self._l:
             self.calls.append(t)
@@ -293,3 +300,96 @@ def test_sweep_job_through_api(stub_project):
     assert res["status"] == "done" and abs(res["t_min"] - 1234) <= 50
     g = c.get(f"/api/groups/{job['group_id']}").json()
     assert len(g["runs"]) == len(res["points"])
+
+
+def test_cancel_stops_the_sweep_and_keeps_finished_points(tmp_path):
+    """Cancelling mid-sweep: no new points start, the result and group end 'cancelled'."""
+    cfg = _cfg(tmp_path)
+    fr = FakeRunner(cfg, lambda t: t - 1234.0, delay=0.05)
+    out = {}
+    th = threading.Thread(target=lambda: out.update(res=S.sweep_clock(fr, tol=1, jobs=2)))
+    th.start()
+    deadline = time.time() + 5
+    while len(fr.calls) < 3 and time.time() < deadline:
+        time.sleep(0.01)
+    gid = fr.db.list_groups("sweep")[0].id
+    assert fr.cancel_group(gid)
+    th.join(10)
+    assert not th.is_alive()
+    res = out["res"]
+    assert res.status == "cancelled"
+    n = len(fr.calls)
+    assert n < 20                                       # a tol=1 search would need many more
+    assert len(res.points) == n                         # every started point finished and is kept
+    g = fr.db.get_group(gid)
+    assert g.status == "cancelled" and g.result["status"] == "cancelled"
+    assert not fr.cancel_group(gid)                     # no longer live
+    assert not fr._cancels
+
+
+def test_cancel_route_and_remove(tmp_path, monkeypatch):
+    """POST /api/groups/{id}/cancel: 409 when finished; a stale 'running' sweep is marked cancelled;
+    then DELETE removes it."""
+    from fastapi.testclient import TestClient
+    from svkit.server.app import create_app
+    cfg = _cfg(tmp_path)
+    app = create_app(cfg)
+    st = app.state.svkit
+    db = st.db
+    done = db.create_group("sweep", {"tol": 50})
+    db.update_group(done.id, status="done")
+    stale = db.create_group("sweep", {"tol": 50})
+    db.update_group(stale.id, result={"group_id": stale.id, "tol": 50, "points": [], "status": "running"})
+    c = TestClient(app)
+    assert c.post("/api/groups/g_9999/cancel").status_code == 404
+    assert c.post(f"/api/groups/{done.id}/cancel").status_code == 409
+    r = c.post(f"/api/groups/{stale.id}/cancel")
+    assert r.status_code == 200 and r.json() == {"group_id": stale.id, "cancelling": False}
+    assert db.get_group(stale.id).status == "cancelled"
+    assert c.get(f"/api/sweeps/{stale.id}").json()["status"] == "cancelled"
+    assert c.delete(f"/api/groups/{stale.id}").status_code == 200
+    # a batch this server is running: the flag is set, the job ends it
+    live = db.create_group("sweep", {"tol": 50})
+    ev = st.runner.open_group(live.id)
+    r = c.post(f"/api/groups/{live.id}/cancel")
+    assert r.status_code == 200 and r.json()["cancelling"] is True and ev.is_set()
+    # a batch run by another process (a run still busy, not ours): refused
+    other = db.create_group("sweep", {"tol": 50})
+    db.create_run("sweep-point", "yosys", group_id=other.id, status="running")
+    assert c.post(f"/api/groups/{other.id}/cancel").status_code == 409
+
+
+def test_runner_cancel_kills_the_running_tool_and_skips_the_rest(tmp_path, monkeypatch):
+    """Runner.synth under a cancelled batch: a running tool is killed and its run ends 'cancelled';
+    later runs of the batch never start."""
+    import svkit.core.runner as R
+    cfg = _cfg(tmp_path)
+    started = threading.Event()
+
+    class Slow:
+        tools = ()
+
+        def run(self, ctx, fl):
+            started.set()
+            ctx.sh("sleep 30")
+            raise RuntimeError("tool exited 143")
+
+    monkeypatch.setattr(R, "resolve_synth", lambda c, f: R.Resolved("yosys", c.flows.synth["yosys"], Slow(), "yosys"))
+    monkeypatch.setattr(R, "SynthAdapter", object)
+    r = Runner(cfg)
+    gid = r.db.create_group("matrix", {}).id
+    r.open_group(gid)
+    try:
+        out = {}
+        th = threading.Thread(target=lambda: out.update(run=r.synth(group_id=gid, kind="sweep-point")))
+        t0 = time.time()
+        th.start()
+        assert started.wait(5)
+        r.cancel_group(gid)
+        th.join(10)
+        assert time.time() - t0 < 10
+        assert out["run"].status == "cancelled"
+        with pytest.raises(R.Cancelled):
+            r.synth(group_id=gid, kind="sweep-point")
+    finally:
+        r.close_group(gid)

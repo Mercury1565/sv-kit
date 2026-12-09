@@ -41,6 +41,10 @@ def seats(adapter: str, n: int) -> threading.BoundedSemaphore | None:
         return s
 
 
+class Cancelled(RuntimeError):
+    """The batch this run belongs to was cancelled before the run started."""
+
+
 def missing_tools(adapter) -> list[str]:
     return [adapter.cfg.tool(t) for t in adapter.tools if not shutil.which(adapter.cfg.tool(t))]
 
@@ -173,6 +177,8 @@ def _error_text(e: BaseException) -> str:
     return str(e) if isinstance(e, (RuntimeError, ConfigError)) and str(e) else f"{type(e).__name__}: {e}"
 
 
+CANCELLED_MSG = "cancelled: the batch was stopped"
+
 QOR_KEYS = ("period", "wns", "hold_wns", "area_total", "area_unit", "cell_count")
 
 
@@ -200,7 +206,38 @@ class Runner:
         self.bus = bus or NULL_BUS
         self.work_root = self.db.state_dir / "work"
         self.tool_notes = compat.pin_tools(cfg)
+        self._cancels: dict[str, threading.Event] = {}   # live batches of this process -> their cancel flag
+        self._cancels_lock = threading.Lock()
         self.db.reap_orphans()   # runs a previous (exited) svkit process left queued/running
+
+    # ------------------------------------------------------------- cancelling batches
+    def open_group(self, gid: str) -> threading.Event:
+        """Register a batch this process is running, so cancel_group() can stop it."""
+        with self._cancels_lock:
+            return self._cancels.setdefault(gid, threading.Event())
+
+    def close_group(self, gid: str) -> None:
+        with self._cancels_lock:
+            self._cancels.pop(gid, None)
+
+    def cancel_group(self, gid: str) -> bool:
+        """Stop a batch this process is running: its running tools are killed, queued runs never start.
+        False when this process is not running that batch."""
+        with self._cancels_lock:
+            ev = self._cancels.get(gid)
+        if ev is None:
+            return False
+        ev.set()
+        return True
+
+    def group_cancelled(self, gid: str | None) -> bool:
+        with self._cancels_lock:
+            ev = self._cancels.get(gid) if gid else None
+        return ev is not None and ev.is_set()
+
+    def _check_cancel(self, gid: str | None) -> None:
+        if self.group_cancelled(gid):
+            raise Cancelled(f"batch {gid} was cancelled")
 
     # ------------------------------------------------------------- helpers
     def _emit_status(self, run_id: str, status: str, message: str | None = None) -> None:
@@ -216,9 +253,15 @@ class Runner:
                 fh.write(line + "\n")
             self.bus.publish({"type": "run.log", "run_id": _rid, "line": line})
 
-        return RunContext(cfg=self.cfg, root=self.cfg.root, workdir=workdir, run_dir=self.db.run_dir(run.id),
-                          run_id=run.id, flow_name=flow_name, plan=plan, env=env, log=log,
-                          cache_dir=self.db.state_dir / "build")
+        ctx = RunContext(cfg=self.cfg, root=self.cfg.root, workdir=workdir, run_dir=self.db.run_dir(run.id),
+                         run_id=run.id, flow_name=flow_name, plan=plan, env=env, log=log,
+                         cache_dir=self.db.state_dir / "build")
+        if run.group_id:
+            with self._cancels_lock:
+                ev = self._cancels.get(run.group_id)
+            if ev is not None:              # cancelling the batch kills this run's tools
+                ctx.cancel = ev
+        return ctx
 
     def _compat_env(self, rs: Resolved, cwd: Path, log: Callable[[str], None] | None = None) -> dict[str, str]:
         """Env for running a wrap command on this host: tool stand-ins on PATH, make SHELL fix."""
@@ -301,6 +344,7 @@ class Runner:
     def sim(self, test: str, *, flow: str | None = None, group_id: str | None = None,
             sets: dict[str, Any] | None = None, use_cache: bool = True, name: str | None = None) -> Run:
         run_name = name
+        self._check_cancel(group_id)
         rs = resolve_sim(self.cfg, flow)
         name, fl, adapter, label = rs.name, rs.flow, rs.adapter, rs.label
         assert isinstance(adapter, SimAdapter)
@@ -350,9 +394,13 @@ class Runner:
                 res.warnings.append(Msg(severity=Severity.info, code="WAVES", text=warn))
             if rs.note:
                 res.warnings.insert(0, Msg(severity=Severity.info, code="FALLBACK", text=rs.note))
+            if ctx.cancel.is_set():
+                return self._finish(run, ctx, t0, "cancelled", None, None, CANCELLED_MSG)
             # exit_code is the tool's: unknown here (the reason carries it), not svkit's own 0
             return self._finish(run, ctx, t0, status, res.model_dump(mode="json"), None, res.reason)
         except Exception as e:  # adapter crash -> error run, never kills the caller
+            if ctx.cancel.is_set():
+                return self._finish(run, ctx, t0, "cancelled", None, None, CANCELLED_MSG)
             ctx.log(traceback.format_exc())
             return self._finish(run, ctx, t0, "error", None, None, _error_text(e))
         finally:
@@ -404,6 +452,16 @@ class Runner:
         g = self.db.create_group("sim-all", {"flow": flow, "tests": tests, "backend": rs.label, "note": rs.note,
                                              "subset": len(tests) < len(known)}, name=batch_name)
         self.bus.publish({"type": "group.updated", "group_id": g.id, "status": g.status})
+        self.open_group(g.id)
+        try:
+            return self._sim_all(g.id, rs, tests, jobs, use_cache)
+        finally:
+            self.close_group(g.id)
+
+    def _sim_all(self, gid: str, rs: Resolved, tests: list[str], jobs: int, use_cache: bool) -> tuple[str, list[Run]]:
+        g = self.db.get_group(gid)
+        name, fl, adapter = rs.name, rs.flow, rs.adapter
+        flow = name
         if fl.build_cmd and fl.mode == "wrap":
             from svkit.adapters.base import RunContext
             ctx = RunContext(cfg=self.cfg, root=self.cfg.root, workdir=self.cfg.root,
@@ -413,15 +471,23 @@ class Runner:
             for line in filter(None, [rs.note, compat.make_env(self.cfg.root / fl.cwd, self.db.state_dir / "shims")[1]]):
                 with open(blog, "a") as fh:
                     fh.write(f"[svkit] {line}\n")
+            ctx.cancel = self.open_group(g.id)
             rc = ctx.sh(P.tmpl(fl.build_cmd, self.cfg), cwd=self.cfg.root / fl.cwd, log_file=blog)
+            if ctx.cancel.is_set():
+                return self._end_cancelled(g.id, [])
             if rc != 0:
                 tail = _tail(blog)
                 self.db.update_group(g.id, status="failed", result={"error": f"build_cmd exit {rc}", "log_tail": tail})
                 hint = "" if rs.shims else tools_hint(adapter, name)
                 raise ConfigError(f"build_cmd `{fl.build_cmd}` failed (exit {rc}); see .svkit/build-{g.id}.log"
                                   + (f"\n{hint}" if hint else "") + (f"\n{tail}" if tail else ""))
-        one = lambda t: self.sim(t, flow=flow, group_id=g.id, use_cache=use_cache)  # noqa: E731
-        runs = []
+
+        def one(t: str) -> Optional[Run]:
+            try:
+                return self.sim(t, flow=flow, group_id=g.id, use_cache=use_cache)
+            except Cancelled:
+                return None
+        runs: list[Optional[Run]] = []
         if jobs > 1 and fl.mode == "wrap" and len(tests) > 1:
             # warm-up: the first test runs alone, so prerequisites the user's build creates on
             # demand and shares between tests (tools, generated files) exist before tests fan out
@@ -429,6 +495,8 @@ class Runner:
             tests = tests[1:]
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
             runs += list(ex.map(one, tests))
+        if self.group_cancelled(g.id):
+            return self._end_cancelled(g.id, [r for r in runs if r is not None])
         status = "done" if all(r.status in ("passed", "done") for r in runs) else "failed"
         self.db.update_group(g.id, status=status,
                              result={"passed": sum(r.status == "passed" for r in runs), "total": len(runs)})
@@ -440,6 +508,7 @@ class Runner:
               sets: dict[str, Any] | None = None, group_id: str | None = None,
               kind: str = "synth", use_cache: bool = True, name: str | None = None) -> Run:
         run_name = name                     # `name` is reused below for the flow name
+        self._check_cancel(group_id)
         rs = resolve_synth(self.cfg, flow)
         name, fl, adapter = rs.name, rs.flow, rs.adapter
         rcfg = rs.cfg or self.cfg
@@ -457,13 +526,16 @@ class Runner:
         run = self.db.create_run(kind, name, cache_key=key, **common)
         self.bus.publish({"type": "run.created", "run": run_summary(run)})
         sem = seats(name, fl.license_seats)
+        held = False
         ctx = None
         t0 = time.time()
-        if sem:
-            self._emit_status(run.id, "queued", "waiting for a license seat")
-            sem.acquire()
         workdir = self.work_root / run.id
         try:
+            if sem:
+                self._emit_status(run.id, "queued", "waiting for a license seat")
+                while not (held := sem.acquire(timeout=0.2)):
+                    if self.group_cancelled(group_id):
+                        return self._finish(run, None, t0, "cancelled", None, None, CANCELLED_MSG)
             # synthesis ALWAYS runs in an isolated work dir (knobs are applied there)
             P.make_workdir(self.cfg, workdir)
             K.apply_files(plan, workdir)
@@ -483,15 +555,19 @@ class Runner:
             if rs.note:
                 res.extra["fallback"] = rs.note
                 res.warnings.insert(0, Msg(severity=Severity.info, code="FALLBACK", text=rs.note))
+            if ctx.cancel.is_set():
+                return self._finish(run, ctx, t0, "cancelled", None, None, CANCELLED_MSG)
             return self._finish(run, ctx, t0, "done", res.model_dump(mode="json"), 0, None)
         except Exception as e:
+            if self.group_cancelled(group_id):
+                return self._finish(run, ctx, t0, "cancelled", None, None, CANCELLED_MSG)
             if ctx:
                 ctx.log(traceback.format_exc())
             hint = "" if rs.shims or fl.mode != "wrap" else tools_hint(adapter, name)
             return self._finish(run, ctx, t0, "error", None, None,
                                 _error_text(e) + (f"\n{hint}" if hint else ""))
         finally:
-            if sem:
+            if held:
                 sem.release()
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -502,10 +578,26 @@ class Runner:
             raise ConfigError("no [experiments] defined in svkit.toml")
         g = self.db.create_group("matrix", {"flow": flow, "experiments": exps}, name=name)
         self.bus.publish({"type": "group.updated", "group_id": g.id, "status": g.status})
-        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-            runs = list(ex.map(lambda e: self.synth(flow=flow, experiment=e, group_id=g.id, use_cache=use_cache),
-                               exps))
+
+        def one(e: str) -> Optional[Run]:
+            try:
+                return self.synth(flow=flow, experiment=e, group_id=g.id, use_cache=use_cache)
+            except Cancelled:
+                return None
+        self.open_group(g.id)
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+                runs = list(ex.map(one, exps))
+            if self.group_cancelled(g.id):
+                return self._end_cancelled(g.id, [r for r in runs if r is not None])
+        finally:
+            self.close_group(g.id)
         status = "done" if all(r.status == "done" for r in runs) else "failed"
         self.db.update_group(g.id, status=status, result={"run_ids": [r.id for r in runs]})
         self.bus.publish({"type": "group.updated", "group_id": g.id, "status": status})
         return g.id, runs
+
+    def _end_cancelled(self, gid: str, runs: list[Run]) -> tuple[str, list[Run]]:
+        self.db.update_group(gid, status="cancelled", result={"cancelled": True, "run_ids": [r.id for r in runs]})
+        self.bus.publish({"type": "group.updated", "group_id": gid, "status": "cancelled"})
+        return gid, runs
